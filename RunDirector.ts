@@ -1,17 +1,20 @@
 /**
- * One Last Job - the run director.
+ * One Last Job - the run director, v2.
  *
- * Place ONE of these in the scene (Place panel -> RunDirector). It finds the pickups, the exit zone
- * and the guard by name, drives the clock, exposure and HUD, and scores the run.
+ * Drop ONE of these into an empty scene and press Play. If the level is not there, it builds it:
+ * three loot zones (LootA, LootB, LootC), an exit zone (Exit) and a patrolling guard (Guard).
+ * If nodes with those names already exist, it uses them instead and changes nothing.
  *
- * Every engine call here is taken from @gnsx/genesys.js 21.0.1 type declarations:
- *   SceneNode.beginPlay / tickPostPhysics / getWorld / getNodeByName / forwardDirection
- *   PickupNode.onPickup / reset
- *   TriggerZoneNode.onActorEntered
- *   World.getFirstPlayerPawn / World.uiManager
+ * Engine surface used, all read from @gnsx/genesys.js 21.0.1 declarations:
+ *   SceneNode: beginPlay, tickPostPhysics, getWorld, getNodeByName, forwardDirection, position, visible, name
+ *   TriggerZoneNode: initialize({filter}), onActorEntered, TriggerFilter.PlayerOnly
+ *   MeshNode: initialize({geometry, material})
+ *   World: add(...objects), getFirstPlayerPawn, uiManager
  *   BasePawnMovementNode.speedMultipliers
- *   NumberDisplay / ProgressBar / CenterMessage (constructor(ui, options), initialize(), setValue(), show())
+ *   NumberDisplay / ProgressBar / CenterMessage
  */
+
+import * as THREE from 'three';
 
 import * as ENGINE from '@gnsx/genesys.js';
 
@@ -30,27 +33,29 @@ import {
   speedForLoad,
 } from '../game-logic.js';
 
-interface LootEntry {
-  node: ENGINE.PickupNode;
+interface LootSpot {
+  name: string;
   kind: LootKind;
+  position: THREE.Vector3;
 }
+
+const LOOT_SPOTS: LootSpot[] = [
+  { name: 'LootA', kind: 'coin', position: new THREE.Vector3(4, 0.5, 4) },
+  { name: 'LootB', kind: 'gem', position: new THREE.Vector3(-5, 0.5, 3) },
+  { name: 'LootC', kind: 'idol', position: new THREE.Vector3(0, 0.5, -6) },
+];
+
+const EXIT_POSITION = new THREE.Vector3(0, 1.5, 9);
+const GUARD_START = new THREE.Vector3(-6, 1, -3);
+const GUARD_END = new THREE.Vector3(6, 1, -3);
 
 @ENGINE.GameClass()
 export class RunDirector extends ENGINE.SceneNode {
-  @ENGINE.property({
-    label: 'Loot plan',
-    description: 'nodeName:kind pairs, comma separated. Kinds are coin, gem or idol.',
-  })
-  public lootPlan = 'LootA:coin,LootB:gem,LootC:idol';
-
-  @ENGINE.property({ label: 'Guard node name', description: 'The node that sweeps the room.' })
-  public guardName = 'Guard';
-
-  @ENGINE.property({ label: 'Exit node name', description: 'The trigger zone the player escapes through.' })
-  public exitName = 'Exit';
+  @ENGINE.property({ label: 'Build the level if missing', description: 'Spawn loot, exit and guard when the named nodes are absent.' })
+  public autoBuildLevel = true;
 
   @ENGINE.property({ label: 'Guard sight range (m)' })
-  public guardRange = 7;
+  public guardRange = 8;
 
   @ENGINE.property({ label: 'Guard half angle (degrees)' })
   public guardHalfAngle = 55;
@@ -59,12 +64,15 @@ export class RunDirector extends ENGINE.SceneNode {
   public restartDelay = 4;
 
   private carried: LootKind[] = [];
+  private taken = new Set<string>();
   private secondsLeft = RUN_SECONDS;
   private exposure = 0;
   private running = false;
   private sinceEnd = 0;
   private guard: ENGINE.SceneNode | null = null;
-  private pickups: LootEntry[] = [];
+  private guardDirection = 1;
+  private lootZones: { zone: ENGINE.TriggerZoneNode; kind: LootKind; name: string }[] = [];
+  private exitZone: ENGINE.TriggerZoneNode | null = null;
   private haulDisplay: ENGINE.NumberDisplay | null = null;
   private clockDisplay: ENGINE.NumberDisplay | null = null;
   private exposureBar: ENGINE.ProgressBar | null = null;
@@ -74,14 +82,19 @@ export class RunDirector extends ENGINE.SceneNode {
     if (!super.beginPlay()) return false;
     const world = this.getWorld();
     if (!world) return true;
+
+    if (this.autoBuildLevel) this.ensureLevel(world);
+    this.bindLevel();
     this.buildWidgets(world);
-    this.bindScene();
     this.resetRun();
     return true;
   }
 
   public override tickPostPhysics(deltaTime: number): void {
     super.tickPostPhysics(deltaTime);
+
+    this.patrolGuard(deltaTime);
+
     if (!this.running) {
       this.sinceEnd += deltaTime;
       if (this.sinceEnd >= this.restartDelay) this.resetRun();
@@ -99,25 +112,84 @@ export class RunDirector extends ENGINE.SceneNode {
     }
   }
 
-  /** Creates the HUD widgets against the world's UI manager. */
+  /** Creates whatever of the five level objects is missing, around the player start. */
+  private ensureLevel(world: ENGINE.World): void {
+    for (const spot of LOOT_SPOTS) {
+      if (this.getNodeByName(spot.name)) continue;
+      this.makeZone(world, spot.name, spot.position, 0.7, 0xffc857);
+    }
+
+    if (!this.getNodeByName('Exit')) {
+      this.makeZone(world, 'Exit', EXIT_POSITION, 1.4, 0x4ade80);
+    }
+
+    if (!this.getNodeByName('Guard')) {
+      const guard = new ENGINE.MeshNode();
+      guard.name = 'Guard';
+      guard.initialize({
+        geometry: new THREE.BoxGeometry(0.9, 1.8, 0.9),
+        material: new THREE.MeshStandardMaterial({ color: 0xef4444 }),
+      });
+      guard.position.copy(GUARD_START);
+      world.add(guard);
+    }
+  }
+
+  /** A trigger volume with a visible box child, so the player can see it. */
+  private makeZone(
+    world: ENGINE.World,
+    name: string,
+    position: THREE.Vector3,
+    size: number,
+    color: number,
+  ): ENGINE.TriggerZoneNode {
+    const zone = new ENGINE.TriggerZoneNode();
+    zone.name = name;
+    zone.initialize({ filter: ENGINE.TriggerFilter.PlayerOnly });
+    zone.position.copy(position);
+    zone.scale.setScalar(size);
+
+    const visual = new ENGINE.MeshNode();
+    visual.name = `${name}Visual`;
+    visual.initialize({
+      geometry: new THREE.BoxGeometry(1, 1, 1),
+      material: new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.35 }),
+    });
+    zone.add(visual);
+
+    world.add(zone);
+    return zone;
+  }
+
+  /** Binds whatever level objects exist now, whether spawned or authored. */
+  private bindLevel(): void {
+    this.lootZones = [];
+    for (const spot of LOOT_SPOTS) {
+      const zone = this.getNodeByName<ENGINE.TriggerZoneNode>(spot.name);
+      if (!zone) continue;
+      if (zone instanceof ENGINE.TriggerZoneNode) {
+        zone.onActorEntered.add(() => this.collect(spot.kind, spot.name));
+      }
+      this.lootZones.push({ zone, kind: spot.kind, name: spot.name });
+    }
+
+    const exit = this.getNodeByName<ENGINE.TriggerZoneNode>('Exit');
+    if (exit) {
+      this.exitZone = exit;
+      if (exit instanceof ENGINE.TriggerZoneNode) {
+        exit.onActorEntered.add(() => {
+          if (this.running) this.endRun(true);
+        });
+      }
+    }
+
+    this.guard = this.getNodeByName<ENGINE.SceneNode>('Guard');
+  }
+
   private buildWidgets(world: ENGINE.World): void {
-    this.haulDisplay = new ENGINE.NumberDisplay(world.uiManager, {
-      label: 'HAUL',
-      prefix: '$',
-      initialValue: 0,
-      minValue: 0,
-    });
-    this.clockDisplay = new ENGINE.NumberDisplay(world.uiManager, {
-      label: 'TIME',
-      initialValue: RUN_SECONDS,
-      minValue: 0,
-    });
-    this.exposureBar = new ENGINE.ProgressBar(world.uiManager, {
-      currentValue: 0,
-      maxValue: 100,
-      minValue: 0,
-      fillColor: '#f97316',
-    });
+    this.haulDisplay = new ENGINE.NumberDisplay(world.uiManager, { label: 'HAUL', prefix: '$', initialValue: 0, minValue: 0 });
+    this.clockDisplay = new ENGINE.NumberDisplay(world.uiManager, { label: 'TIME', initialValue: RUN_SECONDS, minValue: 0 });
+    this.exposureBar = new ENGINE.ProgressBar(world.uiManager, { currentValue: 0, maxValue: 100, minValue: 0, fillColor: '#f97316' });
     this.center = new ENGINE.CenterMessage(world.uiManager, {});
 
     void this.haulDisplay.initialize();
@@ -126,59 +198,54 @@ export class RunDirector extends ENGINE.SceneNode {
     void this.center.initialize();
   }
 
-  /** Binds the pickups and the exit zone found by name in the scene. */
-  private bindScene(): void {
-    this.pickups = [];
-    for (const part of this.lootPlan.split(',')) {
-      const [name, kind] = part.split(':').map((value) => value.trim());
-      if (!name || !kind) continue;
-      const node = this.getNodeByName<ENGINE.PickupNode>(name);
-      if (!node) continue;
-      const lootKind = kind as LootKind;
-      node.onPickup.add(() => this.collect(lootKind));
-      this.pickups.push({ node, kind: lootKind });
+  /** The guard slides between two points and turns to face where it is going. */
+  private patrolGuard(deltaTime: number): void {
+    if (!this.guard) return;
+    const speed = 2.2;
+    this.guard.position.x += this.guardDirection * speed * deltaTime;
+    if (this.guard.position.x > GUARD_END.x) {
+      this.guard.position.x = GUARD_END.x;
+      this.guardDirection = -1;
+    } else if (this.guard.position.x < GUARD_START.x) {
+      this.guard.position.x = GUARD_START.x;
+      this.guardDirection = 1;
     }
-
-    const exit = this.getNodeByName<ENGINE.TriggerZoneNode>(this.exitName);
-    if (exit) {
-      exit.onActorEntered.add(() => {
-        if (this.running) this.endRun(true);
-      });
-    }
-
-    this.guard = this.getNodeByName<ENGINE.SceneNode>(this.guardName);
+    const facing = this.guardDirection > 0 ? Math.PI / 2 : -Math.PI / 2;
+    this.guard.rotation.y = facing;
   }
 
-  private collect(kind: LootKind): void {
-    if (!this.running) return;
+  private collect(kind: LootKind, name: string): void {
+    if (!this.running || this.taken.has(name)) return;
+    this.taken.add(name);
     this.carried.push(kind);
+    const entry = this.lootZones.find((item) => item.name === name);
+    if (entry) entry.zone.visible = false;
     this.applyLoad();
     this.updateHud();
   }
 
-  /** Carrying more slows the player, through the movement node's stacking speed multipliers. */
   private applyLoad(): void {
-    const world = this.getWorld();
-    const pawn = world ? world.getFirstPlayerPawn() : null;
-    if (!pawn) return;
-    const movement = pawn.getNodes(ENGINE.CharacterMovementNode)[0];
+    const movement = this.playerMovement();
     if (!movement) return;
     movement.speedMultipliers.set('haul', speedForLoad(haulLoad(this.carried)));
   }
 
   private clearLoad(): void {
-    const world = this.getWorld();
-    const pawn = world ? world.getFirstPlayerPawn() : null;
-    if (!pawn) return;
-    const movement = pawn.getNodes(ENGINE.CharacterMovementNode)[0];
+    const movement = this.playerMovement();
     if (!movement) return;
     movement.speedMultipliers.delete('haul');
   }
 
-  /** A guard sees the player when they are inside its forward cone and within range. */
+  private playerMovement(): ENGINE.BasePawnMovementNode | null {
+    const world = this.getWorld();
+    const pawn = world ? world.getFirstPlayerPawn() : null;
+    if (!pawn) return null;
+    const movement = pawn.getNodes(ENGINE.CharacterMovementNode)[0];
+    return movement ?? null;
+  }
+
   private updateExposure(deltaTime: number): void {
-    const seen = this.guardSeesPlayer();
-    if (seen) {
+    if (this.guardSeesPlayer()) {
       const rate = exposurePerSecond(haulLoad(this.carried), 1);
       this.exposure = addExposure(this.exposure, deltaTime, rate);
     } else {
@@ -209,7 +276,6 @@ export class RunDirector extends ENGINE.SceneNode {
     this.exposureBar?.setValue(this.exposure);
   }
 
-  /** Ends the run. `escaped` false means busted: caught, or the clock ran out with loot in hand. */
   private endRun(escaped: boolean): void {
     this.running = false;
     this.sinceEnd = 0;
@@ -223,14 +289,14 @@ export class RunDirector extends ENGINE.SceneNode {
     this.clearLoad();
   }
 
-  /** Fresh run: empty hands, full clock, pickups back, HUD reset. */
   private resetRun(): void {
     this.carried = [];
+    this.taken.clear();
     this.secondsLeft = RUN_SECONDS;
     this.exposure = 0;
     this.running = true;
     this.sinceEnd = 0;
-    for (const entry of this.pickups) entry.node.reset();
+    for (const entry of this.lootZones) entry.zone.visible = true;
     this.clearLoad();
     this.center?.hide();
     this.updateHud();
